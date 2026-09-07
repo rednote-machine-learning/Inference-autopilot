@@ -1770,16 +1770,21 @@ def increase_benchmark_request_count(argv: list[str], target_prompts: int) -> in
     """Raise the effective request count for a normal or generated-prefix workload.
 
     SGLang's generated-shared-prefix dataset derives its actual request count
-    from groups times prompts-per-group, so changing only --num-prompts does
-    not lengthen the measurement window.
+    from groups times prompts-per-group.  The latter is the number of requests
+    sharing each prefix and therefore part of the workload shape, not a sample
+    count knob.  Grow the number of independent prefix groups so duration/tail
+    retries do not silently increase prefix reuse.
     """
     if "--gsp-num-groups" not in argv:
         set_cli_option(argv, "--num-prompts", target_prompts)
         return target_prompts
-    groups = int(argv[argv.index("--gsp-num-groups") + 1])
-    effective = max(groups, math.ceil(target_prompts / groups) * groups)
+    prompts_per_group = int(
+        argv[argv.index("--gsp-prompts-per-group") + 1]
+    )
+    groups = max(1, math.ceil(target_prompts / prompts_per_group))
+    effective = groups * prompts_per_group
     set_cli_option(argv, "--num-prompts", effective)
-    set_cli_option(argv, "--gsp-prompts-per-group", effective // groups)
+    set_cli_option(argv, "--gsp-num-groups", groups)
     return effective
 
 
@@ -3029,7 +3034,13 @@ def prepare_run(spec: dict[str, Any]) -> tuple[Path, list[dict[str, Any]]]:
 
 
 def resident_ab_eligible(spec: dict[str, Any]) -> bool:
-    """Return whether two confirmation services fit on disjoint local GPUs."""
+    """Return whether two confirmation services fit on disjoint local GPUs.
+
+    When both configurations are single-GPU and parallel confirmation is
+    available, prefer independent same-configuration replicas.  That makes
+    every configuration run once on every selected GPU instead of pinning the
+    baseline and candidate to different devices for the whole A/B test.
+    """
     search = spec.get("search", {})
     if not search.get("reuse_server_across_repetitions", False):
         return False
@@ -3037,6 +3048,16 @@ def resident_ab_eligible(spec: dict[str, Any]) -> bool:
         return False
     configurations = candidate_matrix(spec)
     if len(configurations) != 2 or {item["kind"] for item in configurations} != {"baseline", "candidate"}:
+        return False
+    if (
+        search.get("confirmation_replica_parallel", False)
+        and int(spec.get("execution", {}).get("parallel_trials", 1)) > 1
+        and len(available_gpu_identifiers(spec)) > 1
+        and all(
+            configuration_accelerator_count(spec, item["config"]) == 1
+            for item in configurations
+        )
+    ):
         return False
     required = sum(
         configuration_accelerator_count(spec, item["config"])
@@ -3299,6 +3320,7 @@ def execute_resident_ab(
                 "resources": {
                     "accelerator_count": session["accelerator_count"],
                     "shared_resident_server_session": True,
+                    "assigned_gpus": deepcopy(session["assigned_gpus"]),
                 },
                 "metrics": summary["metrics"], "slo": summary["slo"],
                 "measurement_validity": summary["measurement_validity"],

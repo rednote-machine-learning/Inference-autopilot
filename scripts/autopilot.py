@@ -3841,6 +3841,42 @@ def shared_prefix_benchmark(workload: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def resize_generated_prefix_benchmark(
+    benchmark: dict[str, Any], target_prompts: int,
+) -> int:
+    """Resize a generated-prefix sample without changing reuse per prefix.
+
+    ``gsp_prompts_per_group`` controls how many requests reuse one prefix and
+    is therefore part of the workload.  Measurement floors may change the
+    number of independent groups, but must not silently increase that reuse.
+    """
+    if benchmark.get("dataset_name") != "generated-shared-prefix":
+        benchmark["num_prompts"] = int(target_prompts)
+        return int(target_prompts)
+    prompts_per_group = max(1, int(benchmark["gsp_prompts_per_group"]))
+    groups = max(1, math.ceil(int(target_prompts) / prompts_per_group))
+    effective_prompts = groups * prompts_per_group
+    benchmark["gsp_num_groups"] = groups
+    benchmark["num_prompts"] = effective_prompts
+    return effective_prompts
+
+
+def record_generated_prefix_execution_shape(
+    workload: dict[str, Any], benchmark: dict[str, Any],
+) -> None:
+    """Persist the exact generated-prefix shape used by an execution stage."""
+    if benchmark.get("dataset_name") != "generated-shared-prefix":
+        return
+    shared_prefix = workload.get("shared_prefix")
+    if not isinstance(shared_prefix, dict):
+        return
+    shared_prefix["groups"] = int(benchmark["gsp_num_groups"])
+    shared_prefix["prompts_per_group"] = int(
+        benchmark["gsp_prompts_per_group"]
+    )
+    workload["num_prompts"] = int(benchmark["num_prompts"])
+
+
 def offline_trial_request_window(
     workload: dict[str, Any], requested_requests: int, requested_warmups: int,
     *, unbounded_client_concurrency: bool,
@@ -4001,9 +4037,7 @@ def build_execution_spec(
         shared_prefix = dict(shared_prefix)
         shared_prefix.pop("num_prompts", None)
         benchmark.update(shared_prefix)
-        groups = benchmark["gsp_num_groups"]
-        benchmark["gsp_prompts_per_group"] = math.ceil(benchmark["num_prompts"] / groups)
-        benchmark["num_prompts"] = groups * benchmark["gsp_prompts_per_group"]
+        resize_generated_prefix_benchmark(benchmark, benchmark["num_prompts"])
     if float(workload.get("prefix_reuse_ratio", 0.0)) > 0 or shared_prefix is not None:
         # Each retry/repetition starts from an equivalent cache state while
         # still exercising prefix reuse within the benchmark window.
@@ -6999,9 +7033,7 @@ def profile_spec(
     # count. Updating only --num-prompts silently leaves the original large
     # group count in place, turning a bounded trace into a full workload run.
     if benchmark.get("dataset_name") == "generated-shared-prefix":
-        groups = max(1, int(benchmark["gsp_num_groups"]))
-        benchmark["gsp_prompts_per_group"] = max(1, math.ceil(profile_prompts / groups))
-        benchmark["num_prompts"] = groups * benchmark["gsp_prompts_per_group"]
+        resize_generated_prefix_benchmark(benchmark, profile_prompts)
     # A profile needs warm kernels and a steady-state interval, not the full
     # confirmation warmup budget. Bound both before the preflight can expand
     # request count to satisfy its duration gate.
@@ -7348,14 +7380,9 @@ def configure_offline_reference_window(
     })
     spec.setdefault("search", {})["measurement_tier"] = phase
     if spec["benchmark"].get("dataset_name") == "generated-shared-prefix":
-        groups = max(1, int(spec["benchmark"]["gsp_num_groups"]))
-        spec["benchmark"]["gsp_prompts_per_group"] = max(
-            1, math.ceil(reference_prompts / groups)
-        )
-        spec["benchmark"]["num_prompts"] = (
-            groups * spec["benchmark"]["gsp_prompts_per_group"]
-        )
+        resize_generated_prefix_benchmark(spec["benchmark"], reference_prompts)
         spec["benchmark"]["baseline_reference_num_prompts"] = spec["benchmark"]["num_prompts"]
+        record_generated_prefix_execution_shape(task["workload"], spec["benchmark"])
 
 
 def confirmation_trial_reserve(task: dict[str, Any]) -> int:
@@ -9389,11 +9416,9 @@ def interaction_spec(
             "flush_cache": True,
         })
         if spec["benchmark"].get("dataset_name") == "generated-shared-prefix":
-            groups = max(1, int(spec["benchmark"]["gsp_num_groups"]))
-            spec["benchmark"]["gsp_prompts_per_group"] = max(
-                1, math.ceil(int(long_reference["num_prompts"]) / groups)
+            resize_generated_prefix_benchmark(
+                spec["benchmark"], int(long_reference["num_prompts"])
             )
-            spec["benchmark"]["num_prompts"] = groups * spec["benchmark"]["gsp_prompts_per_group"]
     return spec
 
 
@@ -9617,12 +9642,11 @@ def confirmation_spec(
         spec["benchmark"]["num_prompts"] = reference_prompts
         spec["benchmark"]["flush_cache"] = True
         if spec["benchmark"].get("dataset_name") == "generated-shared-prefix":
-            groups = max(1, int(spec["benchmark"]["gsp_num_groups"]))
-            spec["benchmark"]["gsp_prompts_per_group"] = max(
-                1, math.ceil(reference_prompts / groups)
+            resize_generated_prefix_benchmark(
+                spec["benchmark"], reference_prompts
             )
-            spec["benchmark"]["num_prompts"] = (
-                groups * spec["benchmark"]["gsp_prompts_per_group"]
+            record_generated_prefix_execution_shape(
+                task["workload"], spec["benchmark"]
             )
     return spec
 
