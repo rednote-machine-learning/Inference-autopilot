@@ -799,6 +799,38 @@ class ValidationTests(unittest.TestCase):
             "baseline-r01", "baseline-r02",
         ])
 
+    def test_confirmation_crosses_tp1_baseline_and_candidate_over_both_gpus(self):
+        spec = {
+            "search": {
+                "strategy": "explicit_configurations",
+                "baseline": {"tp_size": 1},
+                "explicit_configurations": [{
+                    "name": "candidate", "config": {"tp_size": 1, "page_size": 64},
+                }],
+                "include_baseline": True, "repetitions": 2,
+                "bayesian_sequential": True, "bayesian_max_blocks": 2,
+                "reuse_server_across_repetitions": True,
+                "confirmation_replica_parallel": True,
+            },
+            "execution": {"parallel_trials": 2, "env": {}},
+            "hardware": {"gpus_per_host": 2},
+            "budget": {"max_trials": 4},
+        }
+        self.assertFalse(autotune.resident_ab_eligible(spec))
+        trials = autotune.measurement_plan(spec)
+        self.assertEqual([item["name"] for item in trials], [
+            "baseline-r01", "baseline-r02", "candidate-r01", "candidate-r02",
+        ])
+        self.assertTrue(all(item.get("_confirmation_replica") for item in trials))
+        self.assertEqual(
+            [item["name"] for item in autotune.parallel_candidate_batch(spec, trials, 0, {})],
+            ["baseline-r01", "baseline-r02"],
+        )
+        self.assertEqual(
+            [item["name"] for item in autotune.parallel_candidate_batch(spec, trials, 2, {})],
+            ["candidate-r01", "candidate-r02"],
+        )
+
     def test_confirmation_replica_metadata_is_part_of_search_contract(self):
         self.assertIn("confirmation_replica_parallel", autotune.SEARCH_KEYS)
         self.assertIn("confirmation_replica_policy", autotune.SEARCH_KEYS)
@@ -912,9 +944,31 @@ class ValidationTests(unittest.TestCase):
             "--gsp-num-groups", "8", "--gsp-prompts-per-group", "64",
         ]
         effective = autotune.increase_benchmark_request_count(command, 967)
-        self.assertEqual(effective, 968)
-        self.assertEqual(command[command.index("--num-prompts") + 1], "968")
-        self.assertEqual(command[command.index("--gsp-prompts-per-group") + 1], "121")
+        self.assertEqual(effective, 1024)
+        self.assertEqual(command[command.index("--num-prompts") + 1], "1024")
+        self.assertEqual(command[command.index("--gsp-num-groups") + 1], "16")
+        self.assertEqual(command[command.index("--gsp-prompts-per-group") + 1], "64")
+
+    def test_generated_prefix_resize_preserves_reuse_and_records_execution_shape(self):
+        benchmark = {
+            "dataset_name": "generated-shared-prefix",
+            "num_prompts": 40,
+            "gsp_num_groups": 8,
+            "gsp_prompts_per_group": 5,
+        }
+        effective = autopilot.resize_generated_prefix_benchmark(benchmark, 60)
+        self.assertEqual(effective, 60)
+        self.assertEqual(benchmark["gsp_num_groups"], 12)
+        self.assertEqual(benchmark["gsp_prompts_per_group"], 5)
+        workload = {
+            "num_prompts": 40,
+            "shared_prefix": {"groups": 8, "prompts_per_group": 5},
+        }
+        autopilot.record_generated_prefix_execution_shape(workload, benchmark)
+        self.assertEqual(workload["num_prompts"], 60)
+        self.assertEqual(workload["shared_prefix"], {
+            "groups": 12, "prompts_per_group": 5,
+        })
 
     def valid_task(self):
         return {
@@ -1503,6 +1557,31 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(spec["benchmark"]["num_prompts"], 180)
         self.assertEqual(spec["benchmark"]["saturation_waves"], 10)
         self.assertEqual(spec["search"]["measurement_tier"], "refinement")
+
+    def test_offline_reference_window_preserves_prefix_reuse_shape(self):
+        task = self.valid_task()
+        task.update({"deployment_mode": "offline_throughput", "slo": {}})
+        task["workload"].update({
+            "num_prompts": 40,
+            "observed_admission_capacity": 12,
+            "observed_practical_capacity": 6,
+            "shared_prefix": {
+                "groups": 8,
+                "prompts_per_group": 5,
+                "system_prompt_tokens": 192,
+                "question_tokens": 64,
+            },
+        })
+        spec = {"benchmark": autopilot.shared_prefix_benchmark(task["workload"])}
+        autopilot.configure_offline_reference_window(spec, task)
+        self.assertEqual(spec["benchmark"]["num_prompts"], 60)
+        self.assertEqual(spec["benchmark"]["gsp_num_groups"], 12)
+        self.assertEqual(spec["benchmark"]["gsp_prompts_per_group"], 5)
+        self.assertEqual(task["workload"]["num_prompts"], 60)
+        self.assertEqual(task["workload"]["shared_prefix"]["groups"], 12)
+        self.assertEqual(
+            task["workload"]["shared_prefix"]["prompts_per_group"], 5
+        )
 
     def test_offline_practical_capacity_uses_shape_aware_kv_tokens(self):
         task = self.valid_task()
